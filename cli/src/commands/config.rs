@@ -883,10 +883,16 @@ pub fn execute_install_deps(project_root: &Path) -> Result<()> {
             let result = create_dev_link(name, link, project_root);
 
             match result {
-                Ok(locked_pkg) => {
-                    println!("  {} Linked", "✓".green());
-                    lock.upsert_package(locked_pkg);
-                    installed_count += 1;
+                Ok(locked_pkgs) => {
+                    if locked_pkgs.len() > 1 {
+                        println!("  {} Linked {} skills", "✓".green(), locked_pkgs.len());
+                    } else {
+                        println!("  {} Linked", "✓".green());
+                    }
+                    installed_count += locked_pkgs.len();
+                    for pkg in locked_pkgs {
+                        lock.upsert_package(pkg);
+                    }
                 }
                 Err(e) => {
                     println!("  {} Failed: {}", "✗".red(), e);
@@ -968,13 +974,18 @@ fn install_from_dependency(name: &str, dep: &SkillDependency, project_root: &Pat
 }
 
 /// Create a development symlink and return lock info
-fn create_dev_link(name: &str, link: &DevLink, _project_root: &Path) -> Result<LockedPackage> {
-    use std::os::unix::fs::symlink;
+fn create_dev_link(name: &str, link: &DevLink, _project_root: &Path) -> Result<Vec<LockedPackage>> {
+    let raw_source = std::path::Path::new(link.path());
 
-    let source_path = std::path::Path::new(link.path());
-    if !source_path.exists() {
-        return Err(anyhow::anyhow!("Source path does not exist: {}", link.path()));
-    }
+    // Resolve relative paths to absolute (based on cwd) to avoid broken symlinks
+    let source_path = if raw_source.is_relative() {
+        std::env::current_dir()?.join(raw_source)
+    } else {
+        raw_source.to_path_buf()
+    };
+    let source_path = source_path.canonicalize().map_err(|_| {
+        anyhow::anyhow!("Source path does not exist: {}", link.path())
+    })?;
 
     let base_dir = if link.is_local() {
         // Project .claude/
@@ -986,44 +997,106 @@ fn create_dev_link(name: &str, link: &DevLink, _project_root: &Path) -> Result<L
             .join(".claude")
     };
 
-    let link_path = if link.is_plugin() {
-        // Plugin: link directly to .claude/<name>/
-        base_dir.join(name)
-    } else {
-        // Skill: link to .claude/skills/<name>
-        let skills_dir = base_dir.join("skills");
-        if !skills_dir.exists() {
-            fs::create_dir_all(&skills_dir)?;
-        }
-        skills_dir.join(name)
-    };
+    // For plugins, keep original single-link behavior
+    if link.is_plugin() {
+        let link_path = base_dir.join(name);
+        create_single_symlink(&source_path, &link_path)?;
+        let mut locked = LockedPackage::from_dev_link(
+            name,
+            &source_path.to_string_lossy(),
+            &link_path.to_string_lossy(),
+            link.is_local(),
+        );
+        locked.install_type = InstallType::Plugin;
+        return Ok(vec![locked]);
+    }
 
-    // Create parent directory if needed
+    let skills_dir = base_dir.join("skills");
+    if !skills_dir.exists() {
+        fs::create_dir_all(&skills_dir)?;
+    }
+
+    // Check if source is a single skill (SKILL.md at root) or multi-skill directory
+    let has_root_skill = source_path.join("SKILL.md").exists();
+
+    if has_root_skill {
+        // Single skill directory: link directly as .claude/skills/<name>
+        let link_path = skills_dir.join(name);
+        create_single_symlink(&source_path, &link_path)?;
+        let locked = LockedPackage::from_dev_link(
+            name,
+            &source_path.to_string_lossy(),
+            &link_path.to_string_lossy(),
+            link.is_local(),
+        );
+        return Ok(vec![locked]);
+    }
+
+    // Multi-skill directory: find subdirectories containing SKILL.md
+    let mut skill_dirs = Vec::new();
+    for entry in fs::read_dir(&source_path)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() && path.join("SKILL.md").exists() {
+            if let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) {
+                skill_dirs.push((dir_name.to_string(), path));
+            }
+        }
+    }
+
+    if skill_dirs.is_empty() {
+        // No SKILL.md found anywhere, fall back to single link
+        let link_path = skills_dir.join(name);
+        create_single_symlink(&source_path, &link_path)?;
+        let locked = LockedPackage::from_dev_link(
+            name,
+            &source_path.to_string_lossy(),
+            &link_path.to_string_lossy(),
+            link.is_local(),
+        );
+        return Ok(vec![locked]);
+    }
+
+    // Clean up old group-level symlink (e.g., .claude/skills/taosx-skills)
+    let old_group_link = skills_dir.join(name);
+    if old_group_link.is_symlink() || old_group_link.exists() {
+        fs::remove_file(&old_group_link).or_else(|_| fs::remove_dir_all(&old_group_link))?;
+        println!("  {} Removed old link: {}", "✓".green(), name);
+    }
+
+    // Create per-skill symlinks
+    skill_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut locked_packages = Vec::new();
+    for (skill_name, skill_path) in &skill_dirs {
+        let link_path = skills_dir.join(skill_name);
+        create_single_symlink(skill_path, &link_path)?;
+        println!("  {} {} -> {}", "↳".blue(), skill_name.cyan(), skill_path.display());
+        let locked = LockedPackage::from_dev_link(
+            skill_name,
+            &skill_path.to_string_lossy(),
+            &link_path.to_string_lossy(),
+            link.is_local(),
+        );
+        locked_packages.push(locked);
+    }
+
+    Ok(locked_packages)
+}
+
+/// Create a single symlink, removing any existing target first.
+fn create_single_symlink(source: &Path, link_path: &Path) -> Result<()> {
+    use std::os::unix::fs::symlink;
+
     if let Some(parent) = link_path.parent() {
         if !parent.exists() {
             fs::create_dir_all(parent)?;
         }
     }
-
-    // Remove existing link if any
     if link_path.exists() || link_path.is_symlink() {
-        fs::remove_file(&link_path).or_else(|_| fs::remove_dir_all(&link_path))?;
+        fs::remove_file(link_path).or_else(|_| fs::remove_dir_all(link_path))?;
     }
-
-    // Create symlink
-    symlink(source_path, &link_path)?;
-
-    // Return lock info
-    let mut locked = LockedPackage::from_dev_link(
-        name,
-        link.path(),
-        &link_path.to_string_lossy(),
-        link.is_local(),
-    );
-    if link.is_plugin() {
-        locked.install_type = InstallType::Plugin;
-    }
-    Ok(locked)
+    symlink(source, link_path)?;
+    Ok(())
 }
 
 /// Apply configuration (generate SKILLS.md or similar)
